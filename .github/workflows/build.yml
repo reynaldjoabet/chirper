@@ -15,15 +15,12 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A cancelled run saves no cache, so let runs on main finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Give the compiler room for the Iron/jsoniter macro expansions.
   SBT_OPTS: -Xmx4g -XX:ReservedCodeCacheSize=512m
-  # Pin sbt 2's disk cache so the cache step below saves the directory sbt actually uses.
-  # Unset, sbt picks it from XDG_CACHE_HOME or the OS default (SysProp.globalLocalCacheFrom),
-  # and appends /v2 either way.
-  SBT_LOCAL_CACHE: /home/runner/.cache/sbt
 
 jobs:
   # Formatting is independent of Scala and JDK version, so it runs once here
@@ -32,24 +29,44 @@ jobs:
     name: Formatting
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      build-hash: ${{ steps.build-hash.outputs.value }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The one list of files that decide which jars are needed; every cache key uses it.
+      - name: Hash build files
+        id: build-hash
+        env:
+          BUILD_HASH: ${{ hashFiles('*.sbt', 'project/*.sbt', 'project/*.scala', 'project/build.properties') }}
+        run: echo "value=$BUILD_HASH" >> "$GITHUB_OUTPUT"
 
       - name: Set up Java
         uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
-          cache: 'sbt'
-          cache-dependency-path: |
-            **/*.sbt
-            **/project/build.properties
-            **/project/*.scala
-            **/project/**/*.scala
 
+      # Its built-in sbt task cache is enough here: it holds the compiled build definition,
+      # which rarely changes. The build job turns it off and manages its own.
       - name: Set up sbt
         uses: sbt/setup-sbt@v1
+
+      # Only the tools (sbt, its plugins, scalafmt), not the result of the check. Kept apart
+      # from the build job's cache: this job never resolves the project's libraries, and
+      # cache entries cannot be updated once they are saved.
+      - name: Cache scalafmt and sbt jars
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/coursier
+            ~/.ivy2/cache
+            ~/.sbt
+          key: sbt-lint-${{ runner.os }}-${{ steps.build-hash.outputs.value }}-${{ hashFiles('.scalafmt.conf') }}
+          restore-keys: sbt-lint-${{ runner.os }}-
 
       - name: Check formatting
         run: sbt -v "scalafmtSbtCheck; scalafmtCheckAll"
@@ -64,6 +81,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+
         java: ['21', '25']
 
         distribution: [temurin, corretto]
@@ -71,42 +89,72 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Java ${{ matrix.java }} (${{ matrix.distribution }})
         uses: actions/setup-java@v6
         with:
           distribution: ${{ matrix.distribution }}
           java-version: ${{ matrix.java }}
-          cache: 'sbt'
           check-latest: false
-          cache-dependency-path: |
-            **/*.sbt
-            **/project/build.properties
-            **/project/*.scala
-            **/project/**/*.scala
 
       - name: Set up sbt
         uses: sbt/setup-sbt@v1
-
-      # FrontendPlugin runs `npm ci` in ui/ on every leg; caching ~/.npm makes that a local copy.
-      - name: Set up Node
-        uses: actions/setup-node@v6
         with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
+          # Turn off setup-sbt's own cache of ~/.cache/sbt: it is saved only once a week.
+          # The "build cache" steps below save it on every commit to main instead.
+          disk-cache: false
 
-      # sbt 2's content-addressed action cache: compile outputs, test results and the Vite bundle.
-      # Restoring it turns unchanged work into cache hits. Keyed per leg so outputs never cross
-      # JDKs. Skipped on the nightly schedule, whose job is to actually re-run everything.
-      - name: Restore sbt action cache
-        if: github.event_name != 'schedule'
-        uses: actions/cache@v5
+      # Jars do not depend on the JDK, so all matrix legs share this entry.
+      - name: Cache dependencies
+        uses: actions/cache@v6
         with:
-          path: ${{ env.SBT_LOCAL_CACHE }}/v2
-          key: sbt2-${{ runner.os }}-${{ matrix.distribution }}-${{ matrix.java }}-${{ github.sha }}
-          restore-keys: |
-            sbt2-${{ runner.os }}-${{ matrix.distribution }}-${{ matrix.java }}-
+          path: |
+            ~/.cache/coursier
+            ~/.ivy2/cache
+            ~/.sbt
+          key: sbt-deps-${{ runner.os }}-${{ needs.lint.outputs.build-hash }}
+          restore-keys: sbt-deps-${{ runner.os }}-
 
+      # sbt 2 stores task results, such as compiled classes, in ~/.cache/sbt:
+      #   v2/ac  (action cache): maps a hash of a task's inputs to its result
+      #   v2/cas (content-addressable storage): the output files, named by their own hash
+      - name: Restore build cache
+        id: tasks
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/sbt
+          key: sbt-tasks-${{ runner.os }}-${{ matrix.distribution }}-${{ matrix.java }}-${{ needs.lint.outputs.build-hash }}-${{ github.sha }}
+          restore-keys: sbt-tasks-${{ runner.os }}-${{ matrix.distribution }}-${{ matrix.java }}-${{ needs.lint.outputs.build-hash }}-
+
+      # Compiled code comes from the build cache, but `testFull` always runs every test;
+      # plain `test` would skip suites that already passed with the same inputs.
       - name: Compile and test
-        run: sbt -v "Test/compile; test"
+        run: sbt -v "Test/compile; testFull"
+
+      # Pull requests can read main's entries, so only main needs to save them.
+      - name: Save build cache
+        if: github.ref == 'refs/heads/main' && steps.tasks.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/sbt
+          key: ${{ steps.tasks.outputs.cache-primary-key }}
+
+  # The one check to require in branch protection. A failed lint job skips the build
+  # jobs, and GitHub counts skipped checks as passed, so anything but success fails here.
+  ci-passed:
+    name: CI passed
+    if: always()
+    needs: [lint, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to succeed
+        if: needs.lint.result != 'success' || needs.build.result != 'success'
+        env:
+          LINT: ${{ needs.lint.result }}
+          BUILD: ${{ needs.build.result }}
+        run: |
+          echo "::error::Formatting: $LINT, build: $BUILD"
+          exit 1
