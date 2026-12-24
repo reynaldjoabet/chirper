@@ -21,6 +21,9 @@ import play.Environment;
 @Singleton
 public class ChirpRepository {
 
+  /** Newest chirps a timeline returns, so the response doesn't grow with the table. */
+  public static final int MAX_LISTED = 100;
+
   private final Database db;
 
   @Inject
@@ -41,9 +44,9 @@ public class ChirpRepository {
     return chirp;
   }
 
-  /** Newest first. Ids are monotonic, so id order is creation order. */
+  /** The newest {@link #MAX_LISTED}, newest first. Ids are monotonic, so id order is creation order. */
   public List<Chirp> list(Optional<String> author) {
-    var query = Chirp.find.query().orderBy("id desc");
+    var query = Chirp.find.query().orderBy("id desc").setMaxRows(MAX_LISTED);
     author.ifPresent(a -> query.where().eq("author", a));
     return query.findList();
   }

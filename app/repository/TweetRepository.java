@@ -9,6 +9,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import io.ebean.Database;
+import io.ebean.DuplicateKeyException;
 import io.ebean.PagedList;
 import io.ebean.SqlRow;
 import jakarta.inject.Inject;
@@ -94,12 +95,17 @@ public class TweetRepository {
     if (deleted > 0) {
       return false; // was present, now removed
     }
-    db.sqlUpdate(
-            "insert into " + table + " (user_id, tweet_id, created_at) values (:u, :t, :now)")
-        .setParameter("u", userId)
-        .setParameter("t", tweetId)
-        .setParameter("now", Instant.now())
-        .execute();
+    try {
+      db.sqlUpdate(
+              "insert into " + table + " (user_id, tweet_id, created_at) values (:u, :t, :now)")
+          .setParameter("u", userId)
+          .setParameter("t", tweetId)
+          .setParameter("now", Instant.now())
+          .execute();
+    } catch (DuplicateKeyException e) {
+      // The same user's other request inserted the row between the two statements (a double click).
+      // It is on, as asked. "on conflict do nothing" would say this in SQL, but H2 rejects it.
+    }
     return true;
   }
 

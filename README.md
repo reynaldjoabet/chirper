@@ -47,7 +47,7 @@ all of these.
 
 | Method | Path                    | What it does                                            |
 |--------|-------------------------|---------------------------------------------------------|
-| GET    | `/api/chirps`           | Timeline, newest first. `?author=handle` filters.       |
+| GET    | `/api/chirps`           | The newest 100, newest first. `?author=handle` filters. |
 | POST   | `/api/chirps`           | `{"author","body"}` → 201. Handle `[A-Za-z0-9_]{1,15}`, body ≤ 280 chars. |
 | GET    | `/api/chirps/:id`       | One chirp, or a JSON 404.                               |
 | POST   | `/api/chirps/:id/like`  | Increments likes; returns the updated chirp.            |
