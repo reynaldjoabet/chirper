@@ -76,18 +76,8 @@ public class User extends Model {
     save();
   }
 
-  public void activate() {
-    this.activationCode = null;
-    this.active = true;
-    save();
-  }
-
-  public void changePassword(String hash) {
-    this.passwordHash = hash;
-    this.active = true;
-    this.passwordResetCode = null;
-    save();
-  }
+  // Activation and password changes are not here: they depend on a one-time code, so they are
+  // single conditional updates in UserRepository.
 
   public void newPasswordResetCode(String code) {
     this.passwordResetCode = code;

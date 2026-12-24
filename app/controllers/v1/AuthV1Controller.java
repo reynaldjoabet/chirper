@@ -113,14 +113,9 @@ public class AuthV1Controller extends Controller {
   public CompletionStage<Result> registrationActivate(String code) {
     return supplyAsync(
         () ->
-            users
-                .findByActivationCode(code)
-                .map(
-                    user -> {
-                      user.activate();
-                      return ok(message("User successfully activated."));
-                    })
-                .orElseGet(() -> notFound(message("Activation code not found."))),
+            users.activate(code)
+                ? ok(message("User successfully activated."))
+                : notFound(message("Activation code not found.")),
         ec);
   }
 
@@ -136,17 +131,17 @@ public class AuthV1Controller extends Controller {
       return completedFuture(badRequest(message("Your password needs to be at least 8 characters")));
     }
     return supplyAsync(
-        () ->
-            users
-                .findByEmail(email)
-                .map(
-                    user -> {
-                      user.changePassword(
-                          BCrypt.withDefaults().hashToString(BCRYPT_COST, password.toCharArray()));
-                      log.info("user @{} completed registration", user.handle);
-                      return ok(authResponse(user));
-                    })
-                .orElseGet(() -> notFound(message("User not found"))),
+        () -> {
+          // Only an activated account without a password. Otherwise anyone who knows an email could
+          // replace its password here and get a token for it.
+          String hash = BCrypt.withDefaults().hashToString(BCRYPT_COST, password.toCharArray());
+          if (!users.setInitialPassword(email, hash)) {
+            return notFound(message("User not found"));
+          }
+          User user = users.findByEmail(email).orElseThrow();
+          log.info("user @{} completed registration", user.handle);
+          return ok(authResponse(user));
+        },
         ec);
   }
 
@@ -218,7 +213,8 @@ public class AuthV1Controller extends Controller {
         ec);
   }
 
-  // POST /ui/v1/auth/reset
+  // POST /ui/v1/auth/reset — {email, code, password, password2}. Upstream takes no code here, which
+  // lets anyone who knows an email set its password, so this port requires the emailed one.
   public CompletionStage<Result> reset(Http.Request request) {
     JsonNode json = request.body().asJson();
     if (json == null) {
@@ -227,6 +223,7 @@ public class AuthV1Controller extends Controller {
     String email = json.path("email").asText("").trim().toLowerCase();
     String password = json.path("password").asText("");
     String password2 = json.path("password2").asText("");
+    String code = json.path("code").asText("");
     if (!password.equals(password2)) {
       return completedFuture(badRequest(message("Passwords do not match.")));
     }
@@ -234,16 +231,12 @@ public class AuthV1Controller extends Controller {
       return completedFuture(badRequest(message("Your password needs to be at least 8 characters")));
     }
     return supplyAsync(
-        () ->
-            users
-                .findByEmail(email)
-                .map(
-                    user -> {
-                      user.changePassword(
-                          BCrypt.withDefaults().hashToString(BCRYPT_COST, password.toCharArray()));
-                      return ok(message("Password successfully changed!"));
-                    })
-                .orElseGet(() -> notFound(message("User not found"))),
+        () -> {
+          String hash = BCrypt.withDefaults().hashToString(BCRYPT_COST, password.toCharArray());
+          return users.resetPassword(email, code, hash)
+              ? ok(message("Password successfully changed!"))
+              : notFound(message("Password reset code is invalid!"));
+        },
         ec);
   }
 
