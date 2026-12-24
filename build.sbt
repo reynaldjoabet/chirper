@@ -36,6 +36,12 @@ lazy val root = (project in file("."))
   .settings(
     name := "chirper",
 
+    // Play only passes `-encoding utf8 -g`. Without --release, javac targets whatever JDK runs sbt,
+    // so a CI leg on 25 emits class files a 21 runtime refuses to load. 21 is the project's minimum
+    // JDK, and the lowest leg of the CI matrix. -Xlint surfaces unchecked/deprecation detail that
+    // javac otherwise collapses into a one-line "Some input files use..." note.
+    javacOptions ++= Seq("--release", "21", "-Xlint:all"),
+
     // The vendored frontend's 2021-era dependency tree needs npm's pre-npm-7 peer-dependency
     // behavior; a plain `npm ci` fails on peer conflicts before it installs anything.
     frontendInstallCommand := Seq("npm", "ci", "--legacy-peer-deps"),
@@ -59,7 +65,9 @@ lazy val root = (project in file("."))
       // production swaps db.default.url/driver for Postgres without touching code.
       javaJdbc,
       evolutions,
-      "com.h2database" % "h2" % "2.5.252",
+      "com.h2database" % "h2" % "2.6.260",
+      // Production's driver (DATABASE_DRIVER=org.postgresql.Driver, see application.conf)
+      "org.postgresql" % "postgresql" % "42.7.15" % Runtime,
       // Password hashing (maintained bcrypt implementation; jbcrypt has been dormant since 2015)
       "at.favre.lib"        % "bcrypt"             % "0.10.2",
       "jakarta.inject"      % "jakarta.inject-api" % "2.0.1",
